@@ -8,25 +8,64 @@ import re
 from datetime import datetime, timezone, timedelta
 from flask import Flask, render_template_string
 from telebot.types import ReplyKeyboardMarkup, KeyboardButton, InlineKeyboardMarkup, InlineKeyboardButton
-from groq import Groq 
+from groq import Groq
+from dotenv import load_dotenv
+
+load_dotenv()
 
 # === CONFIGURATION ===
 TOKEN_TELEGRAM = os.getenv("TOKEN_TELEGRAM")
 CHAT_ID = os.getenv("CHAT_ID") or os.getenv("ID_CHAT_TELEGRAM")
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
-PORT = int(os.getenv("PORT", 8080))
+PORT = int(os.getenv("PORT", "8080"))
+STATE_FILE = os.getenv("STATE_FILE", "state.json")
+try:
+    LEVERAGE = int(str(os.getenv("LEVERAGE", "20")).strip().rstrip("xX"))
+except ValueError:
+    LEVERAGE = 20
 
 # --- KEAMANAN: WHITELIST SYSTEM (OS VAR) ---
 RAW_WHITELIST = os.getenv("WHITELIST_IDS", "")
 WHITELIST_IDS = [int(i.strip()) for i in RAW_WHITELIST.split(",") if i.strip().isdigit()]
 
 ACTIVE_SIGNALS = []
-TRADE_HISTORY = [] 
-COOLDOWN_COINS = {} 
-LEVERAGE = 20
+TRADE_HISTORY = []
+COOLDOWN_COINS = {}
 
 STABLE_COINS = ["USDCUSDT", "FDUSDUSDT", "TUSDUSDT", "DAIUSDT", "AEURUSDT", "EURUSDT", "GBPUSDT", "BUSDUSDT", "USDPUSDT", "USD1USDT", "USDTUSDT", "UUSDT", "RLUSDUSDT"]
 GROQ_MODEL = "openai/gpt-oss-120b"
+
+# --- STATE PERSISTENCE (sinyal aktif, riwayat, cooldown) ---
+# Sebelumnya semua state hanya di memori: sekali proses restart (redeploy
+# Railway), sinyal yang sedang dimonitor, riwayat trade (bahan belajar
+# win-rate), dan cooldown 4 jam semuanya hilang. State disimpan ke file
+# JSON setiap kali berubah dan dimuat saat startup. Catatan: file ini hidup
+# di filesystem container — selamat dari restart proses, tapi TIDAK selamat
+# dari redeploy yang ganti container; untuk itu perlu database.
+def save_state():
+    try:
+        with open(STATE_FILE, "w") as f:
+            json.dump({
+                "signals": ACTIVE_SIGNALS,
+                "history": TRADE_HISTORY[-200:],
+                "cooldown": {k: v.isoformat() for k, v in COOLDOWN_COINS.items()},
+            }, f)
+    except Exception:
+        pass
+
+def load_state():
+    global ACTIVE_SIGNALS, TRADE_HISTORY, COOLDOWN_COINS
+    try:
+        with open(STATE_FILE) as f:
+            data = json.load(f)
+        ACTIVE_SIGNALS = data.get("signals", [])
+        TRADE_HISTORY = data.get("history", [])
+        COOLDOWN_COINS = {
+            k: datetime.fromisoformat(v)
+            for k, v in data.get("cooldown", {}).items()
+        }
+    except Exception:
+        pass
 
 bot = telebot.TeleBot(TOKEN_TELEGRAM, threaded=True, num_threads=15)
 client_groq = Groq(api_key=GROQ_API_KEY) if GROQ_API_KEY else None
@@ -412,23 +451,112 @@ def format_price(val):
         return f"{val:,.2f}"
     except: return str(val)
 
-# === PERUBAHAN ENDPOINT KE BINANCE FUTURES ===
+# === PRICE SOURCE: BINANCE DENGAN FALLBACK BINGX ===
+# Binance Futures (fapi.binance.com) menjawab HTTP 451 "restricted location"
+# di jaringan ini dan kemungkinan besar juga di region default Railway (US).
+# Tanpa fallback, bot ini MATI TOTAL di sana: scanner pulang kosong,
+# semua analisis jadi SKIP, monitor tidak bisa ambil harga, /cek selalu
+# "IDENTIFIER_NOT_FOUND". Semua fungsi di bawah mencoba Binance dulu,
+# lalu BingX, dan mengembalikan bentuk data yang SAMA supaya pemanggil
+# tidak perlu tahu sumbernya.
 def call_binance_api(endpoint):
     url = f"https://fapi.binance.com{endpoint}"
     try:
-        response = requests.get(url, timeout=10) 
+        response = requests.get(url, timeout=10)
         if response.status_code == 200: return response.json()
     except: return None
     return None
 
-def get_multi_tf_technical(symbol):
+def call_bingx_api(endpoint):
+    url = f"https://open-api.bingx.com{endpoint}"
     try:
-        tv_data = get_tradingview_data(symbol)
+        response = requests.get(url, timeout=10)
+        if response.status_code == 200:
+            data = response.json()
+            if isinstance(data, dict) and data.get("code") == 0:
+                return data.get("data")
+    except: return None
+    return None
+
+def _to_bingx_symbol(symbol):
+    # BTCUSDT -> BTC-USDT
+    if symbol.endswith("USDT"):
+        return symbol[:-4] + "-USDT"
+    return symbol
+
+def _to_binance_symbol(symbol):
+    return symbol.replace("-", "")
+
+def get_ticker_24hr_list():
+    """Semua ticker 24h sebagai list dict {symbol, lastPrice,
+    priceChangePercent, quoteVolume} dalam format Binance (BTCUSDT)."""
+    res = call_binance_api("/fapi/v1/ticker/24hr")
+    if isinstance(res, list) and res:
+        return res
+    data = call_bingx_api("/openApi/swap/v2/quote/ticker")
+    if isinstance(data, list) and data:
+        return [{
+            "symbol": _to_binance_symbol(t.get("symbol", "")),
+            "lastPrice": t.get("lastPrice"),
+            "priceChangePercent": t.get("priceChangePercent"),
+            "quoteVolume": t.get("quoteVolume"),
+        } for t in data]
+    return None
+
+def get_ticker_24hr(symbol):
+    """Satu ticker 24h: {symbol, lastPrice, priceChangePercent, quoteVolume}."""
+    res = call_binance_api(f"/fapi/v1/ticker/24hr?symbol={symbol}")
+    if isinstance(res, dict) and res.get("lastPrice") is not None:
+        return res
+    data = call_bingx_api(f"/openApi/swap/v2/quote/ticker?symbol={_to_bingx_symbol(symbol)}")
+    if isinstance(data, dict) and data.get("lastPrice") is not None:
+        return {
+            "symbol": symbol,
+            "lastPrice": data.get("lastPrice"),
+            "priceChangePercent": data.get("priceChangePercent"),
+            "quoteVolume": data.get("quoteVolume"),
+        }
+    return None
+
+def get_klines(symbol, interval, limit):
+    """Klines sebagai list [openTime, open, high, low, close, ...] kronologis.
+    BingX mengembalikan NEWEST-FIRST, jadi dibalik + candle yang masih
+    terbentuk dibuang; Binance dipakai apa adanya (perilaku lama)."""
+    res = call_binance_api(f"/fapi/v1/klines?symbol={symbol}&interval={interval}&limit={limit}")
+    if isinstance(res, list) and res:
+        return res
+    data = call_bingx_api(
+        f"/openApi/swap/v3/quote/klines?symbol={_to_bingx_symbol(symbol)}&interval={interval}&limit={limit}")
+    if isinstance(data, list) and data:
+        rows = [{
+            "t": int(k.get("time", 0)),
+            "o": k.get("open"), "h": k.get("high"),
+            "l": k.get("low"), "c": k.get("close"),
+        } for k in data]
+        rows.sort(key=lambda r: r["t"])
+        rows = rows[:-1]  # buang candle yang masih terbentuk
+        return [[r["t"], r["o"], r["h"], r["l"], r["c"], "0"] for r in rows]
+    return None
+
+def get_price(symbol):
+    """Harga terakhir: {"price": float} atau None."""
+    res = call_binance_api(f"/fapi/v1/ticker/price?symbol={symbol}")
+    if isinstance(res, dict) and res.get("price") is not None:
+        return {"price": res["price"]}
+    data = call_bingx_api(f"/openApi/swap/v2/quote/ticker?symbol={_to_bingx_symbol(symbol)}")
+    if isinstance(data, dict) and data.get("lastPrice") is not None:
+        return {"price": data["lastPrice"]}
+    return None
+
+def get_multi_tf_technical(symbol, tv_data=None):
+    try:
+        if tv_data is None:
+            tv_data = get_tradingview_data(symbol)
         if not tv_data:
             return "SKIP"
-        # Menggunakan fapi untuk data klines
-        data_4h = call_binance_api(f"/fapi/v1/klines?symbol={symbol}&interval=4h&limit=15")
-        data_1h = call_binance_api(f"/fapi/v1/klines?symbol={symbol}&interval=1h&limit=30")
+        # Klines lewat layer harga (Binance, fallback BingX)
+        data_4h = get_klines(symbol, "4h", 15)
+        data_1h = get_klines(symbol, "1h", 30)
         if not data_4h or len(data_4h) < 6 or not data_1h or len(data_1h) < 2:
             return "INSUFFICIENT"
         c4h = [{"c": float(x[4])} for x in data_4h]
@@ -442,6 +570,63 @@ def get_multi_tf_technical(symbol):
         }
     except: return None
 
+# --- VALIDASI SINYAL SEBELUM DIKIRIM ---
+# Sebelumnya bot mengirim mentah-mentah apa pun yang dikembalikan Groq:
+# tanpa entry/SL/TP lengkap, tanpa cek risk:reward, tanpa cek apakah entry
+# sudah kelewat harga pasar. Gerbang ini menolak sinyal yang melanggar
+# aturan risiko sebelum sampai ke channel.
+def validate_signal(sig, current_price=None, defensive=False):
+    """Return (ok, alasan). Aturan: entry+SL+TP1 wajib ada, probabilitas
+    81-99, R:R ke TP1 >= 1.5 (2.0 saat DEFENSIVE), level berurutan dengan
+    benar, entry berupa level limit yang belum kelewat dan <= 5% dari harga
+    pasar saat ini."""
+    if not sig or sig == "SKIP":
+        return False, "empty"
+    side = str(sig.get("signal", "")).upper()
+    if side not in ("LONG", "SHORT"):
+        return False, "not LONG/SHORT"
+    try:
+        entry = float(sig.get("entry") or 0)
+        tp1 = float(sig.get("tp1") or 0)
+        tp2 = float(sig.get("tp2") or 0)
+        tp3 = float(sig.get("tp3") or 0)
+        sl = float(sig.get("sl") or 0)
+        prob = int(float(sig.get("probability") or 0))
+    except (TypeError, ValueError):
+        return False, "bad numbers"
+    if not entry or not tp1 or not sl:
+        return False, "missing entry/tp1/sl"
+    if not (81 <= prob <= 99):
+        return False, "probability out of 81-99"
+    risk = abs(entry - sl)
+    reward = abs(tp1 - entry)
+    min_rr = 2.0 if defensive else 1.5
+    if risk <= 0 or reward / risk < min_rr:
+        return False, f"R:R to TP1 < {min_rr}"
+    if defensive and prob < 88:
+        return False, "DEFENSIVE needs probability >= 88"
+    if side == "LONG" and not (sl < entry < tp1):
+        return False, "levels out of order (LONG)"
+    if side == "SHORT" and not (tp1 < entry < sl):
+        return False, "levels out of order (SHORT)"
+    if tp2 and ((side == "LONG" and tp2 <= tp1) or (side == "SHORT" and tp2 >= tp1)):
+        return False, "TP2 not beyond TP1"
+    if tp3 and ((side == "LONG" and tp3 <= tp2) or (side == "SHORT" and tp3 >= tp2)):
+        return False, "TP3 not beyond TP2"
+    if current_price:
+        current_price = float(current_price)
+        # Entry limit LONG duduk DI BAWAH harga pasar dan SHORT DI ATASnya.
+        # Level sudah kelewat bila harga sudah bergerak MELALUI entry:
+        # LONG kelewat = harga sudah jatuh di bawah entry; SHORT kelewat =
+        # harga sudah naik di atas entry (toleransi 0,5%).
+        if side == "LONG" and current_price < entry * 0.995:
+            return False, "LONG entry already passed"
+        if side == "SHORT" and current_price > entry * 1.005:
+            return False, "SHORT entry already passed"
+        if abs(entry - current_price) / current_price > 0.05:
+            return False, "entry >5% from market"
+    return True, "ok"
+
 def get_ai_analysis(coin_data):
     if not client_groq: return None
     
@@ -452,7 +637,7 @@ def get_ai_analysis(coin_data):
     if not tv_data:
         return "SKIP"
 
-    tf_data = get_multi_tf_technical(symbol)
+    tf_data = get_multi_tf_technical(symbol, tv_data)
     if tf_data == "INSUFFICIENT" or tf_data is None:
         return "SKIP"
 
@@ -482,6 +667,15 @@ def get_ai_analysis(coin_data):
     2. Architecture: AMD Logic. Cari area Discount.
     3. Exit Strategy: Fibonacci 1.618.
     4. NO Scientific Notation.
+    5. ENTRY ADALAH HARGA LIMIT DI LEVEL, BUKAN HARGA PASAR: LONG masuk di
+       dekat support/discount zone (di bawah harga sekarang), SHORT masuk di
+       dekat resistance/premium zone (di atas harga sekarang), maksimal 5%
+       dari harga sekarang. Jangan pernah mengisi entry = harga sekarang.
+    6. Reward:risk ke TP1 minimal 1.5. Bila Bias DEFENSIVE, hanya kirim
+       LONG/SHORT bila probability >= 88 dan reward:risk ke TP1 >= 2.0;
+       bila tidak memenuhi, kembalikan WAIT.
+    7. Bila bukti saling bertentangan atau tidak ada level yang bersih,
+       kembalikan WAIT — jangan memaksakan sinyal.
     
 [REAL-TIME TECHNICAL DATA - TRADINGVIEW]
 - RSI: {tv_data['rsi']}
@@ -491,10 +685,11 @@ def get_ai_analysis(coin_data):
 - Stochastic: K={tv_data['stoch_k']} D={tv_data['stoch_d']}
 - Momentum: {tv_data['mom']}
 - ROC: {tv_data['roc']}
+- 24h Range: low {tf_data['low_24h']} / high {tf_data['high_24h']}
 
     Output JSON ONLY:
     {{
-        "symbol": "{symbol}", "signal": "LONG/SHORT/WAIT", "entry": {price},
+        "symbol": "{symbol}", "signal": "LONG/SHORT/WAIT", "entry": 0,
         "tp1": 0, "tp2": 0, "tp3": 0, "sl": 0, "probability": 0,
         "reason": "Expert SMC terminology."
     }}
@@ -510,7 +705,11 @@ def get_ai_analysis(coin_data):
             response_format={"type": "json_object"},
             timeout=30 # Sedikit dinaikkan untuk mengakomodasi model 120B
         )
-        return json.loads(completion.choices[0].message.content)
+        result = json.loads(completion.choices[0].message.content)
+        ok, why = validate_signal(result, price, defensive=(bias == "DEFENSIVE"))
+        if not ok:
+            return "SKIP"
+        return result
     except:
         return None
 
@@ -520,6 +719,10 @@ def send_signal_ui(sig_data, target_chat):
     side = str(sig_data.get('signal', 'WAIT')).upper()
     entry, tp1, tp2, tp3, sl = sig_data.get('entry', 0), sig_data.get('tp1', 0), sig_data.get('tp2', 0), sig_data.get('tp3', 0), sig_data.get('sl', 0)
     if not symbol or side not in ['LONG', 'SHORT'] or entry == 0: return
+    # Jaring pengaman kedua: jangan kirim sinyal yang gagal aturan risiko,
+    # dari jalur mana pun fungsi ini dipanggil.
+    ok, _why = validate_signal(sig_data)
+    if not ok: return
 
     roi1, roi2, roi3 = calculate_roi(entry, tp1, side), calculate_roi(entry, tp2, side), calculate_roi(entry, tp3, side)
     side_label = "▲ BULLISH VECTOR" if side == "LONG" else "▼ BEARISH VECTOR"
@@ -550,7 +753,7 @@ def send_signal_ui(sig_data, target_chat):
         f"  ├─ **T2:** `{format_price(tp2)}` (`{roi2:+.1f}%`)\n"
         f"  └─ **T3:** `{format_price(tp3)}` (`{roi3:+.1f}%`)\n\n"
         f"⬥ **RISK MITIGATION (SL)**\n"
-        f"  └─ `{format_price(sl)}` (Isolated 20x)\n"
+        f"  └─ `{format_price(sl)}` (Isolated {LEVERAGE}x)\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
         f"📝 **NEURAL REASONING:**\n"
         f"_{sig_data.get('reason', 'No data from model')}_\n\n"
@@ -561,6 +764,7 @@ def send_signal_ui(sig_data, target_chat):
     bot.send_message(target_chat, msg, parse_mode="Markdown", disable_web_page_preview=False)
     if not any(s.get('symbol') == symbol for s in ACTIVE_SIGNALS):
         ACTIVE_SIGNALS.append(sig_data)
+        save_state()
 
 # --- MONITOR SIGNALS ---
 def monitor_active_signals():
@@ -570,8 +774,8 @@ def monitor_active_signals():
             for sig in ACTIVE_SIGNALS[:]:
                 symbol, entry, side = sig['symbol'], float(sig['entry']), sig['signal'].upper()
                 tp1, tp2, tp3, sl = float(sig['tp1']), float(sig['tp2']), float(sig['tp3']), float(sig['sl'])
-                # Endpoint price khusus futures
-                res = call_binance_api(f"/fapi/v1/ticker/price?symbol={symbol}")
+                # Harga lewat layer (Binance, fallback BingX)
+                res = get_price(symbol)
                 if not res: continue
                 curr, roi = float(res['price']), calculate_roi(entry, float(res['price']), side)
 
@@ -580,18 +784,24 @@ def monitor_active_signals():
                     status, is_finished = "🛑 SL HIT", True
                 elif (side == "LONG" and curr >= tp3) or (side == "SHORT" and curr <= tp3):
                     status, is_finished = "🎯 TP3 HIT", True
-                elif (side == "LONG" and curr >= tp2) or (side == "SHORT" and curr <= tp2):
-                    if not sig.get('tp2_n'):
-                        bot.send_message(CHAT_ID, f"✅ **T2 CORRIDOR BREACHED**\nAsset: #{symbol}\nROI: {roi:+.1f}%"); sig['tp2_n'] = True
-                elif (side == "LONG" and curr >= tp1) or (side == "SHORT" and curr <= tp1):
-                    if not sig.get('tp1_n'):
-                        bot.send_message(CHAT_ID, f"✅ **T1 CORRIDOR BREACHED**\nAsset: #{symbol}\nROI: {roi:+.1f}%"); sig['tp1_n'] = True
+                else:
+                    # Cek tiap level sendiri-sendiri (bukan elif): bila harga
+                    # melompat melewati TP1+TP2 dalam satu poll 60 detik,
+                    # kedua notifikasi tetap terkirim, bukan cuma TP2.
+                    if (side == "LONG" and curr >= tp1) or (side == "SHORT" and curr <= tp1):
+                        if not sig.get('tp1_n'):
+                            bot.send_message(CHAT_ID, f"✅ **T1 CORRIDOR BREACHED**\nAsset: #{symbol}\nROI: {roi:+.1f}%"); sig['tp1_n'] = True
+                    if (side == "LONG" and curr >= tp2) or (side == "SHORT" and curr <= tp2):
+                        if not sig.get('tp2_n'):
+                            bot.send_message(CHAT_ID, f"✅ **T2 CORRIDOR BREACHED**\nAsset: #{symbol}\nROI: {roi:+.1f}%"); sig['tp2_n'] = True
+                    save_state()
 
                 if is_finished:
                     bot.send_message(CHAT_ID, f"{status}\n#{symbol}\nROI: {roi:+.1f}%\nExit: {format_price(curr)}")
                     TRADE_HISTORY.append({"symbol": symbol, "roi": roi, "status": status, "timestamp": datetime.now(timezone.utc).isoformat()})
                     COOLDOWN_COINS[symbol] = datetime.now(timezone.utc) + timedelta(hours=4)
                     ACTIVE_SIGNALS.remove(sig)
+                    save_state()
             time.sleep(60)
         except:
             time.sleep(60)
@@ -599,23 +809,27 @@ def monitor_active_signals():
 # --- DAILY REPORT ---
 def daily_report_scheduler():
     global TRADE_HISTORY
+    last_day = None
     while True:
         now = datetime.now(timezone.utc)
-        if now.hour == 0 and now.minute == 0:
+        # Kirim sekali per hari UTC, pada poll pertama setelah 00:00.
+        # (Cek jam==0 dan menit==0 yang lama bisa kelewat bila proses
+        # restart tepat di tengah malam, dan bisa dobel bila timing geser.)
+        if now.hour == 0 and last_day != now.date():
             yesterday = now - timedelta(days=1)
             trades = [t for t in TRADE_HISTORY if datetime.fromisoformat(t['timestamp']) > yesterday]
             if trades:
                 total_roi = sum([t['roi'] for t in trades])
                 wr = (len([t for t in trades if t['roi'] > 0]) / len(trades)) * 100
                 bot.send_message(CHAT_ID, f"📊 **NEXUS DAILY QUANT REPORT**\n━━━━━━━━━━━━━━\n✅ Vectors: {len(trades)}\n🏆 Accuracy: {wr:.1f}%\n💰 Total ROI: {total_roi:+.2f}%")
-            time.sleep(70)
-        time.sleep(30)
+            last_day = now.date()
+        time.sleep(60)
 
 # --- RUN SCANNER ---
 def run_scanner():
     global COOLDOWN_COINS
-    # Endpoint ticker 24h khusus futures
-    res = call_binance_api("/fapi/v1/ticker/24hr")
+    # Ticker 24h lewat layer harga (Binance, fallback BingX)
+    res = get_ticker_24hr_list()
     if not res: return
     now = datetime.now(timezone.utc)
     COOLDOWN_COINS = {k: v for k, v in COOLDOWN_COINS.items() if v > now}
@@ -640,8 +854,8 @@ def manual_check(message):
         coin = "".join(re.findall(r'[A-Z0-9]', parts[1].upper()))
         symbol = f"{coin}USDT"
         sent_msg = bot.send_message(message.chat.id, f"🔍 `QUANTUM_SCANNING:` **{symbol}**...")
-        # Cek symbol di futures
-        res = call_binance_api(f"/fapi/v1/ticker/24hr?symbol={symbol}")
+        # Cek symbol di futures (Binance, fallback BingX)
+        res = get_ticker_24hr(symbol)
         if res:
             sig = get_ai_analysis(res)
             bot.delete_message(message.chat.id, sent_msg.message_id)
@@ -673,6 +887,9 @@ def status_btn(message):
     bot.send_message(message.chat.id, f"🟢 **SYSTEM DIAGNOSTICS: OPTIMAL**\n🎯 Signals Monitored: {len(ACTIVE_SIGNALS)}")
 
 if __name__ == "__main__":
+    # Pulihkan sinyal aktif, riwayat, dan cooldown dari run sebelumnya
+    load_state()
+
     # JALANKAN WEB SERVER UNTUK APLIKASI
     threading.Thread(target=lambda: app.run(host='0.0.0.0', port=PORT, use_reloader=False), daemon=True).start()
     
