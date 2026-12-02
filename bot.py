@@ -623,13 +623,195 @@ def validate_signal(sig, current_price=None, defensive=False):
             return False, "entry >5% from market"
     return True, "ok"
 
+# --- SMC / ICT (Smart Money Concepts) ---
+# Perintah Lex 2 Des 2026 08:44 WIB: "pakai SMC teknikalnya".
+# Sebelumnya kartu sinyal mengklaim "Neural-SMC" tapi analisisnya hanya
+# indikator (ADX/RSI/Stoch/EMA) — tidak ada satu pun konsep SMC yang
+# benar-benar dihitung. Sekarang SMC dihitung dari klines 4h + 1h dan
+# menjadi GERBANG: sinyal hanya lolos bila struktur + trigger SMC setuju.
+# SMC di sini gerbang + bukti (teks alasan), BUKAN skor probabilitas —
+# probabilitas tetap dari indikator, jadi semua fixture lama tidak berubah.
+def _swings(klines, left=10, right=5):
+    """Swing high/low (index, harga) dari klines [t,o,h,l,c,...].
+    Window kiri 10 (struktur harus terbentuk dari 40 jam) + kanan 5
+    (swing terbaru cukup 20 jam) — hanya swing MAYOR yang dihitung.
+    Swing kecil dari goyangan jam-jaman bukan struktur: bounce yang
+    menembus swing kecil tidak boleh mem-veto sinyal (pelajaran 2 Des:
+    BOS bullish dari swing kecil mem-veto 8/10 SHORT padahal tren bearish)."""
+    highs = [float(k[2]) for k in klines]
+    lows = [float(k[3]) for k in klines]
+    sh, sl = [], []
+    for i in range(left, len(klines) - right):
+        if highs[i] == max(highs[i - left:i + right + 1]):
+            sh.append((i, highs[i]))
+        if lows[i] == min(lows[i - left:i + right + 1]):
+            sl.append((i, lows[i]))
+    return sh, sl
+
+
+def _last_bos(klines, sh, sl):
+    """Arah BOS terakhir: 'BULLISH' (close menembus swing high),
+    'BEARISH' (close menembus swing low), atau None (belum ada).
+    Hanya candle displacement (body >= 50% range) yang dihitung sebagai
+    penembus — close yang merayap melewati level dengan candle kecil
+    (doji) bukan break struktur yang sah."""
+    opens = [float(k[1]) for k in klines]
+    highs = [float(k[2]) for k in klines]
+    lows = [float(k[3]) for k in klines]
+    closes = [float(k[4]) for k in klines]
+
+    def _displacement(j):
+        rng = highs[j] - lows[j]
+        return rng > 0 and abs(closes[j] - opens[j]) >= 0.5 * rng
+
+    events = []
+    for i, p in sh:
+        for j in range(i + 1, len(klines)):
+            if closes[j] > p and _displacement(j):
+                events.append((j, "BULLISH"))
+                break
+    for i, p in sl:
+        for j in range(i + 1, len(klines)):
+            if closes[j] < p and _displacement(j):
+                events.append((j, "BEARISH"))
+                break
+    if not events:
+        return None
+    return max(events, key=lambda e: e[0])[1]
+
+
+def _find_fvg(klines, side):
+    """FVG (fair value gap) terakhir yang belum termitigasi, searah side.
+    Gap harus bermakna (>= 0,5% harga — gap kecil dari goyangan candle
+    biasa bukan imbalance). Kembalikan (bawah, atas) zona atau None."""
+    highs = [float(k[2]) for k in klines]
+    lows = [float(k[3]) for k in klines]
+    closes = [float(k[4]) for k in klines]
+    n = len(klines)
+    for i in range(n - 1, 1, -1):
+        if side == "LONG" and lows[i] > highs[i - 2]:
+            lo, hi = highs[i - 2], lows[i]
+            if (hi - lo) / closes[i] < 0.005:
+                continue
+            if all(c >= lo for c in closes[i + 1:]):
+                return (lo, hi)
+        if side == "SHORT" and highs[i] < lows[i - 2]:
+            lo, hi = highs[i], lows[i - 2]
+            if (hi - lo) / closes[i] < 0.005:
+                continue
+            if all(c <= hi for c in closes[i + 1:]):
+                return (lo, hi)
+    return None
+
+
+def _find_order_block(klines, side):
+    """Order block: candle berlawanan terakhir sebelum candle displacement
+    (body > 60% range) terbaru searah side. Kembalikan (bawah, atas) atau None."""
+    opens = [float(k[1]) for k in klines]
+    highs = [float(k[2]) for k in klines]
+    lows = [float(k[3]) for k in klines]
+    closes = [float(k[4]) for k in klines]
+    for i in range(len(klines) - 1, 1, -1):
+        body = abs(closes[i] - opens[i])
+        rng = highs[i] - lows[i]
+        if rng <= 0 or body < 0.6 * rng:
+            continue
+        if side == "SHORT" and closes[i] < opens[i]:
+            for j in range(i - 1, 0, -1):
+                if closes[j] > opens[j]:
+                    return (lows[j], highs[j])
+            return None
+        if side == "LONG" and closes[i] > opens[i]:
+            for j in range(i - 1, 0, -1):
+                if closes[j] < opens[j]:
+                    return (lows[j], highs[j])
+            return None
+    return None
+
+
+def _smc_setup(symbol, side, price):
+    """Cek SMC untuk satu arah — MODEL TRIGGER (perintah Lex 2 Des 08:50:
+    'jangan limit, kalau sudah trigger baru kasih signal').
+    Sinyal HANYA bila trigger sudah kena SEKARANG: (1) struktur tidak
+    berlawanan (BOS terakhir searah atau belum ada), (2) sweep likuiditas
+    di 1h terakhir, DAN (3) harga sedang berada di dalam/dekat FVG atau
+    order block yang belum termitigasi (<=2%) — retracement ke zona adalah
+    trigger masuk market. Tanpa data klines yang cukup -> tidak lolos.
+    Kembalikan dict ok/evidence/why/sl_level (level SL = tepi jauh zona
+    yang diketuk + buffer 0,5%)."""
+    k4 = get_klines(symbol, "4h", 60)
+    k1 = get_klines(symbol, "1h", 30)
+    if not k4 or len(k4) < 30 or not k1 or len(k1) < 10:
+        return {"ok": False, "evidence": [],
+                "why": "data SMC tidak cukup", "sl_level": None}
+    sh, sl = _swings(k4)
+    if not sh or not sl:
+        return {"ok": False, "evidence": [],
+                "why": "tidak ada swing 4h", "sl_level": None}
+    last_sh = sh[-1][1]
+    last_sl = sl[-1][1]
+    if last_sh <= last_sl:
+        return {"ok": False, "evidence": [],
+                "why": "dealing range tidak valid", "sl_level": None}
+
+    evidence = []
+    bos = _last_bos(k4, sh, sl)
+    want_bos = "BULLISH" if side == "LONG" else "BEARISH"
+    if bos is not None and bos != want_bos:
+        return {"ok": False, "evidence": [],
+                "why": f"BOS terakhir {bos}, berlawanan dengan {side}",
+                "sl_level": None}
+    if bos:
+        evidence.append(f"BOS {bos.lower()}")
+
+    # Sweep likuiditas di 1h terakhir: sumbu menembus swing lalu tutup kembali.
+    swept = False
+    for k in k1[-8:]:
+        h, l, c = float(k[2]), float(k[3]), float(k[4])
+        if side == "SHORT" and h > last_sh and c < last_sh:
+            swept = True
+        if side == "LONG" and l < last_sl and c > last_sl:
+            swept = True
+    if not swept:
+        return {"ok": False, "evidence": evidence,
+                "why": "belum ada sweep likuiditas", "sl_level": None}
+    evidence.append("sweep likuiditas")
+
+    # Harga harus sedang di dalam/dekat FVG atau OB (<=2%) — itu triggernya.
+    def _near(zone):
+        if zone is None:
+            return False
+        lo, hi = zone
+        return lo * 0.98 <= price <= hi * 1.02
+
+    fvg = _find_fvg(k4, side)
+    ob = _find_order_block(k4, side)
+    near_zones = [z for z in (fvg, ob) if _near(z)]
+    if not near_zones:
+        return {"ok": False, "evidence": evidence,
+                "why": "harga belum masuk FVG/OB (trigger belum kena)",
+                "sl_level": None}
+    for z in near_zones:
+        evidence.append(f"{'FVG' if z is fvg else 'OB'} {z[0]:.4g}-{z[1]:.4g}")
+    if side == "SHORT":
+        sl_level = max(z[1] for z in near_zones) * 1.005
+    else:
+        sl_level = min(z[0] for z in near_zones) * 0.995
+    eq = (last_sh + last_sl) / 2
+    evidence.append("harga di " + ("premium" if price > eq else "discount"))
+    return {"ok": True, "evidence": evidence, "why": "ok",
+            "sl_level": sl_level}
+
+
 # --- ANALISIS DETERMINISTIK (OTAK NEXUS, TANPA GROQ) ---
 # Groq dihapus atas permintaan Lex: bot tidak lagi memanggil LLM apa pun.
 # Sebagai gantinya, logika analisis yang sama dengan yang dipakai saat scan
-# manual pagi 2 Des 2026 — aturan kuantitatif SMC/ICT yang eksplisit dan
-# bisa dites: tren 4h + ADX + RSI + posisi terhadap EMA + Stoch + range.
-# Deterministik: data sama -> sinyal sama. Tanpa API key, tanpa biaya,
-# tanpa rate limit, tanpa jawaban LLM yang tidak bisa diprediksi.
+# manual pagi 2 Des 2026 — aturan kuantitatif yang eksplisit dan bisa dites:
+# tren 4h + ADX + RSI + posisi terhadap EMA + Stoch + range, DITAMBAH gerbang
+# SMC (struktur/BOS, sweep likuiditas, FVG, order block) atas perintah Lex
+# 2 Des 08:44 ("pakai SMC teknikalnya"). Deterministik: data sama -> sinyal
+# sama. Tanpa API key, tanpa biaya, tanpa rate limit, tanpa jawaban LLM
+# yang tidak bisa diprediksi.
 def _win_rate_bias():
     """(win_rate, bias) dari TRADE_HISTORY. DEFENSIVE bila win rate < 55%."""
     if not TRADE_HISTORY:
@@ -699,34 +881,49 @@ def analyze_signal(coin_data):
             prob += 2
     if side is None:
         return "SKIP"
+
+    # Gerbang SMC + TRIGGER (perintah Lex 2 Des 08:44 + 08:50): struktur +
+    # sweep + harga di zona harus sudah kena — sinyal MARKET, bukan limit.
+    smc = _smc_setup(symbol, side, price)
+    if not smc["ok"]:
+        return "SKIP"
+    smc_note = " SMC trigger: " + "; ".join(smc["evidence"]) + "."
+
     prob = max(81, min(99, prob))
 
+    # Entry MARKET di harga sekarang (trigger sudah kena); SL di tepi jauh
+    # zona SMC yang diketuk + buffer 0,5%. Tolak bila risiko > 5% harga
+    # atau SL jatuh di sisi yang salah.
+    entry = price
+    sl = smc["sl_level"]
+    risk = (sl - entry) if side == "SHORT" else (entry - sl)
+    if risk <= 0 or risk / price > 0.05:
+        return "SKIP"
+
     if side == "SHORT":
-        entry = high_24h
-        sl = high_24h * 1.02
-        risk = sl - entry
         tp1 = entry - risk * rr_mult
         tp2 = low_24h if low_24h < tp1 else entry - risk * 2.5
         tp3 = entry - risk * 4.0
         dist_ema = (ema50 - price) / ema50 * 100
         reason = (f"4h bearish, ADX {adx:.1f}, RSI {rsi:.1f}, "
                   f"price {dist_ema:.0f}% below EMA50; "
-                  f"limit short at range high, SL above it.")
+                  f"MARKET short — trigger kena, SL di atas zona.")
         if stoch_k > 70:
             reason += f" Stoch overbought {stoch_k:.1f}/{stoch_d:.1f}."
     else:
-        entry = low_24h
-        sl = low_24h * 0.98
-        risk = entry - sl
         tp1 = entry + risk * rr_mult
         tp2 = high_24h if high_24h > tp1 else entry + risk * 2.5
         tp3 = entry + risk * 4.0
         reason = (f"4h bullish, ADX {adx:.1f}, RSI {rsi:.1f}, "
-                  f"positive momentum; limit long at range low, SL below it.")
+                  f"positive momentum; MARKET long — trigger kena, "
+                  f"SL di bawah zona.")
+
+    reason += smc_note
 
     result = {"symbol": symbol, "signal": side, "entry": entry,
               "tp1": tp1, "tp2": tp2, "tp3": tp3, "sl": sl,
-              "probability": prob, "reason": reason}
+              "probability": prob, "reason": reason,
+              "order_type": "MARKET", "filled": True}
     ok, _why = validate_signal(result, price, defensive=defensive)
     if not ok:
         return "SKIP"
@@ -754,6 +951,9 @@ def send_signal_ui(sig_data, target_chat):
     meter_fill = int(prob // 10)
     meter = "⬥" * meter_fill + "⬦" * (10 - meter_fill)
     tv_link = f"https://www.tradingview.com/chart/?symbol=BINANCE:{symbol}"
+    entry_header = ("ENTRY — MARKET (TRIGGERED)"
+                    if sig_data.get("order_type") == "MARKET"
+                    else "ENTRY CORRIDOR")
 
     msg = (
         f"╔══════════════════════╗\n"
@@ -764,7 +964,7 @@ def send_signal_ui(sig_data, target_chat):
         f"⬥ **ALGORITHM:** `Neural-SMC v4.0 | AI-Quant Engine`\n"
         f"⬥ **STRENGTH:** `[{meter}] {prob}%` \n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
-        f"┌─── **ENTRY CORRIDOR** ───┐\n"
+        f"┌─── **{entry_header}** ───┐\n"
         f"   ` {format_price(entry)} `\n"
         f"└──────────────────────┘\n\n"
         f"⬥ **QUANTITATIVE TARGETS**\n"
