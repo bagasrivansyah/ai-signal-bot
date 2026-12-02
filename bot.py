@@ -8,7 +8,6 @@ import re
 from datetime import datetime, timezone, timedelta
 from flask import Flask, render_template_string
 from telebot.types import ReplyKeyboardMarkup, KeyboardButton, InlineKeyboardMarkup, InlineKeyboardButton
-from groq import Groq
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -16,7 +15,6 @@ load_dotenv()
 # === CONFIGURATION ===
 TOKEN_TELEGRAM = os.getenv("TOKEN_TELEGRAM")
 CHAT_ID = os.getenv("CHAT_ID") or os.getenv("ID_CHAT_TELEGRAM")
-GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 PORT = int(os.getenv("PORT", "8080"))
 STATE_FILE = os.getenv("STATE_FILE", "state.json")
 try:
@@ -33,7 +31,6 @@ TRADE_HISTORY = []
 COOLDOWN_COINS = {}
 
 STABLE_COINS = ["USDCUSDT", "FDUSDUSDT", "TUSDUSDT", "DAIUSDT", "AEURUSDT", "EURUSDT", "GBPUSDT", "BUSDUSDT", "USDPUSDT", "USD1USDT", "USDTUSDT", "UUSDT", "RLUSDUSDT"]
-GROQ_MODEL = "openai/gpt-oss-120b"
 
 # --- STATE PERSISTENCE (sinyal aktif, riwayat, cooldown) ---
 # Sebelumnya semua state hanya di memori: sekali proses restart (redeploy
@@ -68,7 +65,6 @@ def load_state():
         pass
 
 bot = telebot.TeleBot(TOKEN_TELEGRAM, threaded=True, num_threads=15)
-client_groq = Groq(api_key=GROQ_API_KEY) if GROQ_API_KEY else None
 app = Flask(__name__)
 
 # --- DASHBOARD HTML (ULTRA-LUXURY WITH LIVE HIT TRACKER & DUAL ALERTS) ---
@@ -571,7 +567,7 @@ def get_multi_tf_technical(symbol, tv_data=None):
     except: return None
 
 # --- VALIDASI SINYAL SEBELUM DIKIRIM ---
-# Sebelumnya bot mengirim mentah-mentah apa pun yang dikembalikan Groq:
+# Sebelumnya bot mengirim mentah-mentah apa pun yang dihasilkan analisis:
 # tanpa entry/SL/TP lengkap, tanpa cek risk:reward, tanpa cek apakah entry
 # sudah kelewat harga pasar. Gerbang ini menolak sinyal yang melanggar
 # aturan risiko sebelum sampai ke channel.
@@ -627,91 +623,114 @@ def validate_signal(sig, current_price=None, defensive=False):
             return False, "entry >5% from market"
     return True, "ok"
 
-def get_ai_analysis(coin_data):
-    if not client_groq: return None
-    
+# --- ANALISIS DETERMINISTIK (OTAK NEXUS, TANPA GROQ) ---
+# Groq dihapus atas permintaan Lex: bot tidak lagi memanggil LLM apa pun.
+# Sebagai gantinya, logika analisis yang sama dengan yang dipakai saat scan
+# manual pagi 2 Des 2026 — aturan kuantitatif SMC/ICT yang eksplisit dan
+# bisa dites: tren 4h + ADX + RSI + posisi terhadap EMA + Stoch + range.
+# Deterministik: data sama -> sinyal sama. Tanpa API key, tanpa biaya,
+# tanpa rate limit, tanpa jawaban LLM yang tidak bisa diprediksi.
+def _win_rate_bias():
+    """(win_rate, bias) dari TRADE_HISTORY. DEFENSIVE bila win rate < 55%."""
+    if not TRADE_HISTORY:
+        return 0.0, "NEUTRAL"
+    wins = [t for t in TRADE_HISTORY if t.get('roi', 0) > 0]
+    win_rate = (len(wins) / len(TRADE_HISTORY)) * 100
+    return win_rate, ("BULLISH" if win_rate > 55 else "DEFENSIVE")
+
+def analyze_signal(coin_data):
     symbol = coin_data.get('symbol')
-    price = float(coin_data.get('lastPrice') or coin_data.get('price', 0))
+    try:
+        price = float(coin_data.get('lastPrice') or coin_data.get('price', 0))
+    except (TypeError, ValueError):
+        return "SKIP"
+    if not price:
+        return "SKIP"
 
     tv_data = get_tradingview_data(symbol)
     if not tv_data:
         return "SKIP"
-
     tf_data = get_multi_tf_technical(symbol, tv_data)
     if tf_data == "INSUFFICIENT" or tf_data is None:
         return "SKIP"
 
-    learning_log = ""
-    if TRADE_HISTORY:
-        recent = TRADE_HISTORY[-50:]
-        learning_log = "\n[PAST PERFORMANCE CONTEXT]:\n" + "\n".join([f"- {r['symbol']}: {r['status']} ({r['roi']:+.1f}%)" for r in recent])
-        wins = [t for t in TRADE_HISTORY if t['roi'] > 0]
-        win_rate = (len(wins) / len(TRADE_HISTORY)) * 100 if TRADE_HISTORY else 0
-        bias = "BULLISH" if win_rate > 55 else "DEFENSIVE"
+    rsi = float(tv_data['rsi'])
+    adx = float(tv_data['adx'])
+    ema50 = float(tv_data['ema50'])
+    stoch_k = float(tv_data['stoch_k'])
+    stoch_d = float(tv_data['stoch_d'])
+    trend = tf_data['trend_4h']
+    high_24h = float(tf_data['high_24h'])
+    low_24h = float(tf_data['low_24h'])
+
+    # Range terlalu sempit = tidak ada level yang bersih.
+    if high_24h <= low_24h or (high_24h - low_24h) / price < 0.005:
+        return "SKIP"
+    # Oversold dalam: jangan kejar short; overbought ekstrem: jangan long.
+    if rsi < 30 or rsi > 70:
+        return "SKIP"
+    # Tanpa tren (ADX rendah) tidak ada sinyal.
+    if adx < 30:
+        return "SKIP"
+
+    win_rate, bias = _win_rate_bias()
+    defensive = bias == "DEFENSIVE"
+    rr_mult = 2.0 if defensive else 1.6
+
+    # Skor probabilitas 81-99 dari bukti, bukan dari LLM.
+    prob = 82
+    if adx >= 40:
+        prob += 2
+    elif adx >= 35:
+        prob += 1
+    if 33 <= rsi <= 42:
+        prob += 1
+    if abs(price - ema50) / ema50 > 0.10:
+        prob += 1
+
+    side = None
+    if trend == "BEARISH" and price < ema50 and rsi <= 55:
+        side = "SHORT"
+        if stoch_k > 70:
+            prob += 2
+    elif trend == "BULLISH" and rsi <= 60:
+        side = "LONG"
+        if stoch_k < 30:
+            prob += 2
+    if side is None:
+        return "SKIP"
+    prob = max(81, min(99, prob))
+
+    if side == "SHORT":
+        entry = high_24h
+        sl = high_24h * 1.02
+        risk = sl - entry
+        tp1 = entry - risk * rr_mult
+        tp2 = low_24h if low_24h < tp1 else entry - risk * 2.5
+        tp3 = entry - risk * 4.0
+        dist_ema = (ema50 - price) / ema50 * 100
+        reason = (f"4h bearish, ADX {adx:.1f}, RSI {rsi:.1f}, "
+                  f"price {dist_ema:.0f}% below EMA50; "
+                  f"limit short at range high, SL above it.")
+        if stoch_k > 70:
+            reason += f" Stoch overbought {stoch_k:.1f}/{stoch_d:.1f}."
     else:
-        win_rate = 0
-        bias = "NEUTRAL"
+        entry = low_24h
+        sl = low_24h * 0.98
+        risk = entry - sl
+        tp1 = entry + risk * rr_mult
+        tp2 = high_24h if high_24h > tp1 else entry + risk * 2.5
+        tp3 = entry + risk * 4.0
+        reason = (f"4h bullish, ADX {adx:.1f}, RSI {rsi:.1f}, "
+                  f"positive momentum; limit long at range low, SL below it.")
 
-    prompt = f"""
-    Role: Lead Quantitative Researcher at Hedge Fund.
-    System Status: Analyze {symbol} at {format_price(price)}.
-    Matrix: 4H Trend {tf_data['trend_4h']}, 1H Price Action.
-    {learning_log}
-
-    [QUANT LEARNING METRICS]
-    - Win Rate: {win_rate:.1f}% | Bias: {bias}
-
-    Task: Berikan Sniper Signal berbasis Machine Learning SMC & Quantitative Model.
-    Logic Protocols:
-    1. Dynamic Confidence: Hitung skor probabilitas unik (Range 81% - 99%).
-    2. Architecture: AMD Logic. Cari area Discount.
-    3. Exit Strategy: Fibonacci 1.618.
-    4. NO Scientific Notation.
-    5. ENTRY ADALAH HARGA LIMIT DI LEVEL, BUKAN HARGA PASAR: LONG masuk di
-       dekat support/discount zone (di bawah harga sekarang), SHORT masuk di
-       dekat resistance/premium zone (di atas harga sekarang), maksimal 5%
-       dari harga sekarang. Jangan pernah mengisi entry = harga sekarang.
-    6. Reward:risk ke TP1 minimal 1.5. Bila Bias DEFENSIVE, hanya kirim
-       LONG/SHORT bila probability >= 88 dan reward:risk ke TP1 >= 2.0;
-       bila tidak memenuhi, kembalikan WAIT.
-    7. Bila bukti saling bertentangan atau tidak ada level yang bersih,
-       kembalikan WAIT — jangan memaksakan sinyal.
-    
-[REAL-TIME TECHNICAL DATA - TRADINGVIEW]
-- RSI: {tv_data['rsi']}
-- ADX: {tv_data['adx']}
-- EMA50: {tv_data['ema50']}
-- EMA200: {tv_data['ema200']}
-- Stochastic: K={tv_data['stoch_k']} D={tv_data['stoch_d']}
-- Momentum: {tv_data['mom']}
-- ROC: {tv_data['roc']}
-- 24h Range: low {tf_data['low_24h']} / high {tf_data['high_24h']}
-
-    Output JSON ONLY:
-    {{
-        "symbol": "{symbol}", "signal": "LONG/SHORT/WAIT", "entry": 0,
-        "tp1": 0, "tp2": 0, "tp3": 0, "sl": 0, "probability": 0,
-        "reason": "Expert SMC terminology."
-    }}
-    """
-    try:
-        completion = client_groq.chat.completions.create(
-            model=GROQ_MODEL,
-            messages=[
-                {"role": "system", "content": "Anda adalah AI trading kuantitatif spesialis SMC dan ICT. Anda WAJIB merespons HANYA dalam format JSON murni tanpa kalimat basa-basi."},
-                {"role": "user", "content": prompt}
-            ],
-            temperature=0.2, # Menurunkan suhu untuk menajamkan perhitungan logika SMC/ICT
-            response_format={"type": "json_object"},
-            timeout=30 # Sedikit dinaikkan untuk mengakomodasi model 120B
-        )
-        result = json.loads(completion.choices[0].message.content)
-        ok, why = validate_signal(result, price, defensive=(bias == "DEFENSIVE"))
-        if not ok:
-            return "SKIP"
-        return result
-    except:
-        return None
+    result = {"symbol": symbol, "signal": side, "entry": entry,
+              "tp1": tp1, "tp2": tp2, "tp3": tp3, "sl": sl,
+              "probability": prob, "reason": reason}
+    ok, _why = validate_signal(result, price, defensive=defensive)
+    if not ok:
+        return "SKIP"
+    return result
 
 def send_signal_ui(sig_data, target_chat):
     if not sig_data or sig_data == "SKIP": return
@@ -838,7 +857,7 @@ def run_scanner():
     targets = sorted(valid, key=lambda x: float(x['priceChangePercent']), reverse=True)[:4] + sorted(valid, key=lambda x: float(x['priceChangePercent']))[:4] + sorted(valid, key=lambda x: float(x['quoteVolume']), reverse=True)[:2]
     for t in {v['symbol']: v for v in targets}.values():
         if any(s.get('symbol') == t['symbol'] for s in ACTIVE_SIGNALS) or t['symbol'] in COOLDOWN_COINS: continue
-        sig = get_ai_analysis(t)
+        sig = analyze_signal(t)
         if sig and sig != "SKIP":
             send_signal_ui(sig, CHAT_ID)
             time.sleep(15)
@@ -857,7 +876,7 @@ def manual_check(message):
         # Cek symbol di futures (Binance, fallback BingX)
         res = get_ticker_24hr(symbol)
         if res:
-            sig = get_ai_analysis(res)
+            sig = analyze_signal(res)
             bot.delete_message(message.chat.id, sent_msg.message_id)
             if sig == "SKIP" or not sig:
                 bot.send_message(message.chat.id, f"⚠️ `INSUFFICIENT_DATA:` {symbol}")
